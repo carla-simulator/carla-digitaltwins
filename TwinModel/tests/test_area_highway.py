@@ -61,8 +61,7 @@ def _union(m, kind):
 def test_the_area_polygons_are_the_road_surface():
     m = _build(ON, [MAJOR, MINOR])
     assert m.metadata["surfaces"]["drivable_source"] == "area_highway"
-    # within the polygons' extent (they stop 6 m short of the road ends, where the lane
-    # graph's surface stays)
+    # within the polygons' extent (they stop 6 m short of the road ends)
     window = shape({"type": "Polygon", "coordinates": [[(-140, -140), (140, -140), (140, 140), (-140, 140), (-140, -140)]]})
     drivable = _union(m, "drivable").intersection(window)
     kerb = _kerb([MAJOR, MINOR]).intersection(window)
@@ -90,8 +89,7 @@ def test_a_road_without_a_polygon_keeps_the_lane_graph_surface():
 
 
 def test_a_polygon_narrower_than_the_street_leaves_no_gap():
-    """A polygon that maps the major street 2 m short of its north kerb replaces it; the rest
-    of the street stays paved, with no strip missing between the two."""
+    """A polygon covering part of the street replaces it there, with no gap to the rest."""
     def narrow(lines):
         return unary_union([ln.buffer(10.0, cap_style="flat") for ln in lines]).buffer(-6.0)
 

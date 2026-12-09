@@ -48,13 +48,11 @@ MIN_SURFACE_AREA = 0.5  # m^2, drop slivers below this
 SLIVER_MEAN_WIDTH_M = 0.4
 SLIVER_MAX_AREA = 30.0
 SLIT_CLOSE_M = 0.25  # closing radius on the drivable surface (see build_surfaces step 2)
-# area:highway road surface (DataSources.area_highway): a lane-graph carriageway or junction
-# polygon whose AREA_COVER_FRACTION lies within AREA_COVER_TOL_M of the area polygons is
-# replaced by them; sidewalk bands reach AREA_SNAP_M past the lane-graph kerb to meet theirs
-AREA_COVER_TOL_M = 1.0
-AREA_COVER_FRACTION = 0.6
+# area:highway replacement thresholds (DataSources.area_highway)
+AREA_COVER_TOL_M = 1.0  # how close to the area polygons counts as covered
+AREA_COVER_FRACTION = 0.6  # covered share at which a lane-graph piece is replaced
 AREA_REMNANT_MIN_M2 = 2.0  # smaller leftovers of a replaced piece are dropped with it
-AREA_SNAP_M = 1.5
+AREA_SNAP_M = 1.5  # how far sidewalk bands reach past the lane-graph kerb
 AREA_CORNER_REACH_M = 6.0  # a corner's kerb curve reaches this far past the junction polygon
 MIN_ISLAND_AREA = 2.0   # m^2, smaller drivable holes are filled instead of becoming islands
 MAX_ISLAND_AREA = 400.0  # m^2, larger holes are city blocks (kept as holes, no island surface)
@@ -368,8 +366,7 @@ class _Arm:
 
 
 def _road_areas_union(model: TwinModel) -> Polygon | MultiPolygon:
-    """The OSM area:highway road surface (lanegraph ``meta["road_areas_wkt"]``), clipped to
-    the model's bbox; empty when there is none."""
+    """The area:highway road surface clipped to the bbox; empty when there is none."""
     wkts = model.metadata.get("road_areas_wkt") or []
     if not wkts:
         return Polygon()
@@ -1457,8 +1454,7 @@ def build_surfaces(model: TwinModel,
         lanegraph_drivable = _clean(unary_union([_base_drivable, added.difference(_lots_union)]))
     lanegraph_drivable = _clean(lanegraph_drivable.simplify(SIMPLIFY_TOL, preserve_topology=True))
     source = "osm_tags"
-    # OSM area:highway polygons (DataSources.area_highway, lanegraph meta["road_areas_wkt"]):
-    # the carriageways and junction polygons they cover give way to them
+    # area:highway polygons replace the carriageways and junctions they cover
     road_areas = _road_areas_union(model)
     area_mode = not road_areas.is_empty
     replaced_ids: set[str] = set()      # carriageway road ids and "junction:<id>" the polygons replace
@@ -1468,15 +1464,11 @@ def build_surfaces(model: TwinModel,
         replaced_ids = {k for k, g in pieces.items()
                         if g.area > 0 and g.intersection(reach).area >= AREA_COVER_FRACTION * g.area}
         replaced = [pieces[k] for k in replaced_ids]
-        # what the area polygons do not cover keeps the lane graph's surface: the pieces they
-        # do not replace, and the parts of a replaced carriageway farther than
-        # AREA_COVER_TOL_M from them (a street the polygons map only in part). The step wedges
-        # and slit closings added above belong to the replaced kerbs and go with them.
+        # keep the lane graph's surface wherever the area polygons do not cover it
         remnants = {}
         for k in replaced_ids:
             if k.startswith("junction:"):
-                # a junction polygon's leftovers are its square corners beyond the polygons'
-                # kerb radii, not lanes: they go
+                # junction leftovers are square corners beyond the kerb radii: drop them
                 remnants[k] = Polygon()
                 continue
             beyond = _clean(pieces[k].difference(reach), min_area=AREA_REMNANT_MIN_M2)
@@ -1669,8 +1661,7 @@ def build_surfaces(model: TwinModel,
                 continue
             inner, outer = b.inner, b.outer
             if area_mode and b.lane.type in ("sidewalk", "verge"):
-                # the kerb is the area polygon's edge, not the lane graph's: reach in so the
-                # band meets it (the drivable cut below trims the overlap)
+                # reach in to the area polygon's kerb (the drivable cut trims the overlap)
                 inner = max(0.0, inner - AREA_SNAP_M)
             if b.lane.type == "sidewalk" and faces is not None:
                 fr, w = faces[b.left]
@@ -1693,8 +1684,7 @@ def build_surfaces(model: TwinModel,
     # (no buildings around) a wrap of the junction polygon as wide as the arms' raised strip
     # (verge + sidewalk) so the corner apron reaches the sidewalk band
     if area_mode:
-        # the plaza sidewalks follow the lane graph's junction plaza; with area polygons every
-        # junction wraps their kerb instead (below)
+        # with area polygons, junction sidewalks wrap their kerb instead (below)
         plaza_sidewalks = []
     plaza_ids = {rid for _, rid in plaza_sidewalks}
     raised_parts["sidewalk"].extend(plaza_sidewalks)
@@ -1748,8 +1738,7 @@ def build_surfaces(model: TwinModel,
             cut_buildings = not buildings.is_empty and not (lay is not None and lay < 0)
             geom = _clean(unary_union([g for g, _ in group]))
             if area_mode and kind == "sidewalk":
-                # fill the strip between a band's end and the area polygons' kerb (a corner
-                # curve, a flare the lane graph does not have)
+                # fill the strip between a band's end and the area polygons' kerb
                 kerb = _clean(low.buffer(AREA_SNAP_M, join_style="round").difference(low))
                 geom = _clean(unary_union([geom, kerb.intersection(geom.buffer(AREA_SNAP_M))]))
                 # and drop what the replaced kerbs left standing away from the new one

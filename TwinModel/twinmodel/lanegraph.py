@@ -4200,15 +4200,13 @@ def _parking_lots(osm: OsmData, frame: LocalFrame) -> list[str]:
 
 
 def _road_areas(osm: OsmData, frame: LocalFrame) -> list[str]:
-    """WKT (model space) of the road surface polygons: closed ways and multipolygon relations
-    tagged ``area:highway`` with a drivable class (``DataSources.area_highway``)."""
+    """WKT (model space) of the drivable ``area:highway`` polygons."""
     drivable = profiles.get().lane.drivable_classes
     return _tagged_areas(osm, frame, lambda tags: tags.get("area:highway") in drivable)
 
 
 def _tagged_areas(osm: OsmData, frame: LocalFrame, wanted) -> list[str]:
-    """WKT (model space) of the closed ways and multipolygon relations whose tags satisfy
-    ``wanted``."""
+    """WKT (model space) of the closed ways and multipolygons whose tags satisfy ``wanted``."""
     out: list[str] = []
     member_ways: set[int] = set()
     for rel in osm.relations:
