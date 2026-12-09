@@ -1,6 +1,4 @@
-"""Splits and merges off the freeway (``JunctionRules.split_merge_gores``) and short service
-connectors (``LaneRules.service_connectors``): a station rotary whose one-way loop splits into
-two branches right behind its entrance."""
+"""Split/merge gores and service connectors on a station rotary."""
 from __future__ import annotations
 
 import math
@@ -24,9 +22,7 @@ ON = profiles.EU_DENSE.with_(
 
 
 def _rotary(entrance: float = 15.0):
-    """A two-way street along x; a one-way service loop leaves it at x = -20, splits 15 m in
-    into an outer branch and an inner one 4 m from it, and the two rejoin before the exit at
-    x = 20."""
+    """A street along x with a one-way service loop that splits in two and rejoins."""
     e = entrance
     pts = {1: (-150, 0), 2: (-20, 0), 3: (20, 0), 4: (150, 0),
            5: (-20, e), 6: (20, e),
@@ -81,8 +77,7 @@ def test_a_short_connector_is_a_road_only_with_the_option():
 
 
 def test_a_gore_too_close_to_the_street_folds_into_the_crossing():
-    """Behind a 10 m entrance no road of validate.SLIVER_M (5 m) is left between the split and
-    the street: the two become one crossing instead of a gore and a sliver."""
+    """A split 10 m behind the street folds into the crossing instead of leaving a sliver."""
     m = _build(ON, _rotary(entrance=10.0))
     junction_ids = {j.id for j in m.junctions}
     for r in m.roads:
@@ -93,8 +88,7 @@ def test_a_gore_too_close_to_the_street_folds_into_the_crossing():
 
 
 def test_two_short_one_way_stubs_meeting_head_on_stay_dropped():
-    """Two short unnamed one-way service ways that end in each other are a dead end in the
-    data, not a connector: each meets only the other at its far end."""
+    """Two short service stubs that only meet each other are a dead end, not a connector."""
     pts = {1: (-150, 0), 2: (-20, 0), 3: (20, 0), 4: (150, 0), 5: (0, 12)}
     els = [{"type": "node", "id": i, "lat": LAT + y * M_LAT, "lon": LON + x * M_LON}
            for i, (x, y) in pts.items()]

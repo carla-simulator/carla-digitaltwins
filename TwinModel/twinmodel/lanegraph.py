@@ -113,9 +113,7 @@ def _offset_polyline(coords: list[tuple[float, float]], d: float, mitre_limit: f
                 scale = 1.0 / max(cos_half, 1.0 / mitre_limit)
                 n = n * scale
         out.append((float(pts[i, 0] + d * n[0]), float(pts[i, 1] + d * n[1])))
-    # on the inside of a bend tighter than |d| the offset vertices run backwards (a cusp the
-    # reference line would loop through): keep only the points that move forward along the
-    # original line
+    # drop offset points that run backwards on the inside of a bend tighter than |d|
     kept = [out[0]]
     for i in range(1, len(out)):
         t = seg[min(i, len(seg)) - 1]
@@ -1068,10 +1066,7 @@ def _way_is_road(w: OsmWay, length_m: float, ramp_nodes: frozenset[int] | set[in
             return bool(w.nodes) and w.nodes[0] in shared_nodes and w.nodes[-1] in shared_nodes
         if w.tags.get("service") in ("parking_aisle", "driveway", "drive-through", "emergency_access"):
             return False
-        # LaneRules.service_connectors: a short unnamed service way whose both ends meet a road
-        # in its own right (``street_nodes``: not another short unnamed service way) is a
-        # connector, such as a station rotary's entrance, not a spur. Two such stubs meeting
-        # only each other stay a dead end and are dropped.
+        # LaneRules.service_connectors: keep a short service way whose both ends meet a road
         connector = (P.lane.service_connectors and bool(w.nodes)
                      and w.nodes[0] in street_nodes and w.nodes[-1] in street_nodes)
         if (not w.tags.get("name") and length_m < P.lane.service_min_length and not connector
@@ -1181,16 +1176,12 @@ class _UnionFind:
 # junctions is still merged by the clustering loop (step 7a) — that merge is bounded by real
 # overlap, the crawl it replaces was not.
 
-# a road between a split / merge gore and the next junction may be shorter than
-# ``junction.sliver_m`` (the gore links lane to lane, there is no turn to fit in), but not
-# shorter than this: validate.SLIVER_M, below which a road between two junctions is a defect
+# shortest road allowed next to a split / merge gore (validate.SLIVER_M)
 GORE_ARM_MIN_M = 5.0
 
 
 def _split_merge_nodes(chains: list["_Chain"], intersection: set[int], oneway) -> set[int]:
-    """Intersection nodes where one one-way chain splits into two or two merge into one, and
-    no other chain meets (``JunctionRules.split_merge_gores``). ``oneway(chain)``: whether the
-    chain is one-way; one-way chains run along their node order."""
+    """Nodes where one one-way chain splits into two or two merge into one, and nothing else."""
     io: dict[int, list[int]] = defaultdict(lambda: [0, 0, 0])  # in, out, two-way
     for ch in chains:
         a, b = ch.nodes[0], ch.nodes[-1]
@@ -1356,8 +1347,7 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
         lons, lats = zip(*coords)
         x, y = frame.to_local(np.array(lons), np.array(lats))
         way_length[w.id] = _polyline_length(list(zip(np.atleast_1d(x), np.atleast_1d(y))))
-    # nodes of the drivable ways that are roads in their own right: every class but service,
-    # named or long service ways, aisles (LaneRules.service_connectors)
+    # nodes of ways that are roads in their own right (LaneRules.service_connectors)
     street_nodes: set[int] = set()
     if P.lane.service_connectors:
         for w in osm.ways:
@@ -2626,9 +2616,7 @@ def build_lanegraph(osm: OsmData, frame: LocalFrame, bbox: tuple[float, float, f
     plain_roads = list(roads)
 
     def keep_length(r: Road, contact: str) -> float:
-        """``_pull_back``'s ``min_length`` for ``r`` at ``contact`` (it keeps twice that): a road
-        whose other end is a split / merge gore keeps GORE_ARM_MIN_M
-        (JunctionRules.split_merge_gores)."""
+        """``_pull_back``'s ``min_length``: GORE_ARM_MIN_M when the other end is a gore."""
         other = road_end_cluster.get(r.id, {}).get("end" if contact == "start" else "start")
         if other is not None and other.kind == "gore" and other.node_ids[0] in split_merge:
             return max(P.geometry.min_road_length, GORE_ARM_MIN_M / 2.0)
