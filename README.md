@@ -324,3 +324,7 @@ Once the map generation process is complete:
 6. Launch the target project. Unreal Engine will detect the plugin automatically and compile it if necessary.
 
 > Note: **Make sure the target project is also using the same Unreal Engine version and build to avoid compatibility issues.**
+
+## License
+
+This project is released under the [MIT License](LICENSE).
