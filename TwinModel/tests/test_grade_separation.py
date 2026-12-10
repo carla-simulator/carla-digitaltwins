@@ -180,3 +180,62 @@ def test_the_abutment_step_is_welded(frame):
             steps.append(abs(float(zd - za)))
     assert steps, "the fixture must have at least one deck/approach joint"
     assert max(steps) <= 0.05, f"abutment step of {max(steps):.2f} m left in the surface"
+
+
+# ------------------------------------------------------ decks that meet in a junction
+
+def _embankment_dem(y0: float, top: float) -> Elevation:
+    """Flat 0, climbing to ``top`` over 10 m north of ``y0``: the approach embankment of the
+    decks below, the rest bare earth under them."""
+    step = 2.0
+    xs = np.arange(-600.0, 600.0 + step, step)
+    ys = np.arange(-600.0, 600.0 + step, step)
+    _, Y = np.meshgrid(xs, ys)
+    return Elevation(top * np.clip((Y - y0) / 10.0, 0.0, 1.0), float(xs[0]), float(ys[0]),
+                     step, step, source="synthetic")
+
+
+def _split_osm(frame: LocalFrame) -> OsmData:
+    """A deck that the bbox cuts at its south end and that splits in two at (0, 0); both
+    branches land on approaches on an embankment north of y = 160. The first deck has no
+    abutment of its own: its only one is the split, where it meets the two branches."""
+    data = OsmData()
+    data.bbox_swne = BBOX
+    nid = [0]
+
+    def node(x: float, y: float) -> int:
+        nid[0] += 1
+        lon, lat = frame.to_wgs84(x, y)
+        data.nodes[nid[0]] = OsmNode(nid[0], float(lat), float(lon))
+        return nid[0]
+
+    deck = {**DECK, "bridge": "yes", "layer": "1"}
+    split = node(0.0, 0.0)
+    data.ways.append(OsmWay(1, [node(0.0, -240.0), node(0.0, -120.0), split], dict(deck)))
+    for way, x in ((2, 120.0), (4, -120.0)):
+        land = node(x, 180.0)
+        data.ways.append(OsmWay(way, [split, node(x / 2, 90.0), land], dict(deck)))
+        data.ways.append(OsmWay(way + 1, [land, node(x, 240.0)], dict(DECK)))
+    return data
+
+
+def test_decks_meeting_in_a_junction_share_its_z(frame):
+    """Before, a deck end in a junction counted as free: the clipped deck fell to the bare
+    earth under it (0 m) while the branches it splits into climbed to their 8 m abutments."""
+    m = _build(frame, _split_osm(frame), _embankment_dem(160.0, 8.0))
+    decks = deck_road_ids(m)
+    contact = []
+    for j in m.junctions:
+        for r in m.roads:
+            if r.id not in decks:
+                continue
+            for end, link in (("start", r.predecessor), ("end", r.successor)):
+                if link is not None and link.element == "junction" and link.id == j.id:
+                    c = r.reference_line.coords
+                    contact.append((r.id, (c[0] if end == "start" else c[-1])[2]))
+    assert len(contact) >= 3, f"the fixture must split the deck in a junction, got {contact}"
+    zs = [z for _, z in contact]
+    assert max(zs) - min(zs) < 0.5, f"decks meet the junction at different z: {contact}"
+    for rid in decks:
+        z = np.asarray(m.road(rid).reference_line.coords)[:, 2]
+        assert z.min() > 6.0, f"{rid} drops to {z.min():.2f} m: down to the bare earth"
