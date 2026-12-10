@@ -37,6 +37,7 @@ from shapely.ops import unary_union
 
 from .. import profiles
 from ..model import Building, CurbLine, Road, TwinModel, road_osm_layer
+from ..surfaces import ground_layer_of
 from .mesh import (MATERIALS, _add_marking, _add_surface, _grid_split, _polygons, _z,
                    triangulate_polygon)
 
@@ -595,6 +596,12 @@ def _add_curb_strip(mb: MeshBuilder, model: TwinModel, curb: CurbLine, subdivide
     return _add_wall_ring(mb, line, z0 + curb.height, z0, curb_uv=curb.height)
 
 
+def ground_layer(model: TwinModel) -> Optional[int]:
+    """OSM layer the ground sits on (``surfaces.ground_layer_of``), None on a single-layer model."""
+    layers = {road_osm_layer(r) for r in model.roads}
+    return ground_layer_of(layers) if len(layers) > 1 else None
+
+
 def building_geometry(model: TwinModel, b: Building, level_height: float, default_levels: int
                       ) -> tuple[float, float]:
     """(base z, roof z) of a building: base = lowest datum sample on the footprint minus
@@ -605,7 +612,7 @@ def building_geometry(model: TwinModel, b: Building, level_height: float, defaul
     xy = np.concatenate(pts) if pts else np.zeros((0, 2))
     if len(xy) == 0:
         return 0.0, 0.0
-    z = np.asarray(model.sample_z(xy[:, 0], xy[:, 1]), dtype=np.float64)
+    z = np.asarray(model.sample_z(xy[:, 0], xy[:, 1], layer=ground_layer(model)), dtype=np.float64)
     base = float(z.min()) - BUILDING_SINK
     return base, base + b.effective_height(level_height, default_levels) + BUILDING_SINK
 
@@ -848,6 +855,8 @@ def export_ue(model: TwinModel, out_dir: Path | str, name: Optional[str] = None,
             minx, miny = min(minx, b0[0]), min(miny, b0[1])
             maxx, maxy = max(maxx, b0[2]), max(maxy, b0[3])
     if minx is not None:
+        # the slab follows the ground, not the decks above it
+        g_layer = ground_layer(model)
         slab = box(minx - GROUND_PLANE_MARGIN, miny - GROUND_PLANE_MARGIN,
                    maxx + GROUND_PLANE_MARGIN, maxy + GROUND_PLANE_MARGIN)
         for tile, piece in _tiles_of(slab, tile_m):
@@ -856,13 +865,13 @@ def export_ue(model: TwinModel, out_dir: Path | str, name: Optional[str] = None,
                 verts, faces = triangulate_polygon(poly)
                 if len(faces) == 0:
                     continue
-                zz = np.asarray(model.sample_z(verts[:, 0], verts[:, 1]), dtype=np.float64)
+                zz = np.asarray(model.sample_z(verts[:, 0], verts[:, 1], layer=g_layer), dtype=np.float64)
                 base0 = b.add_vertices(np.column_stack([verts, zz - GROUND_PLANE_DROP]))
                 b.add_faces("groundplane", faces, base0)
         # boundary wall: CW ring so the right-hand normal points inward (faces the map)
         rim = LineString(shapely.geometry.polygon.orient(slab, -1.0).exterior.coords).segmentize(GROUND_PLANE_GRID)
         xy = np.asarray(rim.coords)[:, :2]
-        zg = np.asarray(model.sample_z(xy[:, 0], xy[:, 1]), dtype=np.float64) - GROUND_PLANE_DROP
+        zg = np.asarray(model.sample_z(xy[:, 0], xy[:, 1], layer=g_layer), dtype=np.float64) - GROUND_PLANE_DROP
         n_boundary = _add_wall_ring(mb(0, "boundary", (0, 0)), rim, zg + BOUNDARY_WALL_HEIGHT, zg)
     else:
         n_boundary = 0

@@ -76,8 +76,9 @@ class RoadDatum:
                  max_dist: Optional[float] = None, segment: float = SEGMENT_M,
                  reach_pad: float = REACH_PAD_M, k: int = K_NEIGHBOURS,
                  cross_slope: float = 0.0, cross_slope_cap: float = 10.0,
-                 layer_fallback: float = LAYER_FALLBACK_M):
-        """``max_dist`` defaults to the active profile's ``elevation.datum_max_dist_m``."""
+                 layer_fallback: float = LAYER_FALLBACK_M,
+                 layer_of: Optional[dict[str, int]] = None):
+        """``max_dist`` defaults to the active profile's ``elevation.datum_max_dist_m``; ``layer_of`` overrides ``road_osm_layer`` per road id (a connecting road takes its junction's layer)."""
         if max_dist is None:
             max_dist = profiles.get().elevation.datum_max_dist_m
         self.elevation = elevation
@@ -87,7 +88,7 @@ class RoadDatum:
         self.cross_slope = float(cross_slope)
         self.cross_slope_cap = float(cross_slope_cap)
         self.layer_fallback = float(layer_fallback)
-        self._layer_trees: dict[int, tuple[Optional[cKDTree], np.ndarray]] = {}
+        self._layer_trees: dict[Any, tuple[Optional[cKDTree], np.ndarray]] = {}
         self._surface_tree: Optional[tuple[Optional[cKDTree], np.ndarray]] = None
         lines, covers, s_arrays, z_arrays, wl, wr = [], [], [], [], [], []
         pts, zs, rid = [], [], []
@@ -112,7 +113,7 @@ class RoadDatum:
             z_arrays.append(c[:, 2])
             wl.append(l + self.reach_pad)
             wr.append(rr + self.reach_pad)
-            road_layers.append(road_osm_layer(r))
+            road_layers.append(layer_of[r.id] if layer_of and r.id in layer_of else road_osm_layer(r))
             dense = _densify(c[:, :3], segment)
             pts.append(dense[:, :2])
             zs.append(dense[:, 2])
@@ -180,6 +181,17 @@ class RoadDatum:
             idx = np.flatnonzero(self.layers[self.rid] >= 0)
             self._surface_tree = (cKDTree(self.xy[idx]) if len(idx) else None, idx)
         return self._surface_tree
+
+    def _below_samples(self, layer: int) -> tuple[Optional[cKDTree], np.ndarray]:
+        """(KD-tree over the 1 m samples of the roads on 0 <= layer' <= ``layer``, their global indices)."""
+        key = ("below", int(layer))
+        hit = self._layer_trees.get(key)
+        if hit is None:
+            lay = self.layers[self.rid]
+            idx = np.flatnonzero((lay >= 0) & (lay <= int(layer)))
+            hit = ((cKDTree(self.xy[idx]) if len(idx) else None), idx)
+            self._layer_trees[key] = hit
+        return hit
 
     def nearest(self, x, y, layer: Optional[int] = None) -> tuple[np.ndarray, np.ndarray]:
         """(road z at the covering reference-line point, distance to it) for each xy.
@@ -265,7 +277,10 @@ class RoadDatum:
             # Any road *above ground*, that is: a ground vertex over a tunnel must not drop
             # into it (the fallback to the tunnel is kept only for a query on a tunnel layer).
             tree, idx = self.tree, None
-            if self.has_tunnels and (layer is None or int(layer) >= 0):
+            if layer is not None and int(layer) >= 0:
+                # never climb onto a deck above the queried layer: the ground under a viaduct is not the viaduct
+                tree, idx = self._below_samples(int(layer))
+            elif self.has_tunnels and layer is None:
                 tree, idx = self._surface_samples()
             if tree is None:
                 tree, idx = self.tree, None
