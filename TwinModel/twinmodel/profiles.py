@@ -380,6 +380,8 @@ class DataSources:
     ingest.elevation). Region-specific open data first, global fallbacks last."""
     ortho: tuple[str, ...]
     dem: tuple[str, ...]
+    # use OSM ``area:highway`` polygons as the road surface where they cover the lane graph
+    area_highway: bool = False
 
 
 @dataclass(frozen=True)
