@@ -71,6 +71,8 @@ class LaneRules:
     grade_separated_classes: frozenset[str] = frozenset({"motorway", "motorway_link"})
     # ramp classes: an end of one of these on a grade-separated mainline is a gore
     link_classes: frozenset[str] = frozenset({"motorway_link", "trunk_link"})
+    # keep short unnamed service ways whose both ends meet other roads (connectors)
+    service_connectors: bool = False
 
     def for_class(self, highway: str) -> ClassDefaults:
         return self.classes.get(highway, self.fallback)
@@ -164,6 +166,8 @@ class JunctionRules:
     # nose junction ``2 * gore_nose_m`` long, because a road with two successors must be a
     # junction in OpenDRIVE (and CARLA's MapBuilder::GetLaneNext only follows one).
     gore_model: Literal["taper", "junction"] = "junction"
+    # treat one-way splits / merges off the freeway as unclustered gores of their own
+    split_merge_gores: bool = False
     # parallel-type entrance: acceleration lane at full width, then an end taper to zero
     # (AASHTO Green Book 7th ed. §10.9.6 / Table 10-3: 900-1,200 ft for a 60-70 mph freeway
     # and a 25-30 mph ramp; the end taper 300 ft, i.e. 25:1 on a 12 ft lane). Both are capped
