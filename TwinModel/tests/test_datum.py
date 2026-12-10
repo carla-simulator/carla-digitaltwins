@@ -181,3 +181,30 @@ def test_validate_z_error_measures_xodr_vs_datum_not_dem(tmp_path):
     assert rep["z_error"]["p95"] < 0.02
     assert rep["z_error_dem"]["p95"] > 0.1
     assert "z_error_dem" in summary(rep)
+
+
+def test_junction_plane_does_not_overshoot_its_contacts():
+    """Three contacts almost on one line (Odaiba's j77: a ramp end between two arms of a
+    street) fit a plane steeply tilted across that line, and a connecting road that curves
+    off it fell 16 m below every arm. Inside the junction the plane stays between its
+    contacts' heights."""
+    lanes = _lanes([3.5], [3.5])
+    arm_a = _road("a", [(-60.0, 0.0, 4.0), (0.0, 0.0, 4.0)], lanes,
+                  successor=RoadLink("junction", "j"))
+    arm_b = _road("b", [(12.0, 1.0, 6.7), (60.0, 1.0, 6.7)], lanes,
+                  predecessor=RoadLink("junction", "j"))
+    arm_c = _road("c", [(30.0, 1.5, 3.7), (30.0, 60.0, 3.7)], lanes,
+                  predecessor=RoadLink("junction", "j"))
+    # contacts (0, 0, 4.0), (12, 1, 6.7), (30, 1.5, 3.7): nearly collinear, far from coplanar
+    conn = _road("jc", [(0.0, 0.0, 0.0), (8.0, -14.0, 0.0), (22.0, -14.0, 0.0), (30.0, 1.5, 0.0)],
+                 lanes, junction_id="j", predecessor=RoadLink("road", "a", "end"),
+                 successor=RoadLink("road", "c", "start"))
+    m = TwinModel(name="t", origin_lat=BBOX[0], origin_lon=BBOX[1], bbox_wgs84=BBOX,
+                  roads=[arm_a, arm_b, arm_c, conn])
+    harmonize_junction_z(m, blend_m=20.0)
+    contacts = [np.asarray(arm_a.reference_line.coords)[-1, 2],
+                np.asarray(arm_b.reference_line.coords)[0, 2],
+                np.asarray(arm_c.reference_line.coords)[0, 2]]
+    z = np.asarray(conn.reference_line.coords)[:, 2]
+    assert z.min() >= min(contacts) - 1e-6 and z.max() <= max(contacts) + 1e-6, \
+        f"connecting road {z.min():.2f}..{z.max():.2f} m, contacts {min(contacts):.2f}..{max(contacts):.2f} m"
