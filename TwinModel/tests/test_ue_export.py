@@ -527,3 +527,45 @@ def test_sidewalk_top_sits_a_curb_height_above_the_road_edge(tmp_path):
     # crossings stay at road level (vehicles must not beach): their z offset is millimetres
     cross = [s for s in m.surfaces if s.kind == "crossing"]
     assert all(s.z_offset <= 0.01 for s in cross)
+
+
+def _slab_z_over(slab_tri: np.ndarray, xy: np.ndarray) -> np.ndarray:
+    """Highest slab z over each xy (-inf where no slab triangle covers it)."""
+    import shapely
+    e1, e2 = slab_tri[:, 1, :2] - slab_tri[:, 0, :2], slab_tri[:, 2, :2] - slab_tri[:, 0, :2]
+    tri = slab_tri[np.abs(e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]) > 1e-9]
+    pi, ti = shapely.STRtree(shapely.polygons(tri[:, :, :2])).query(
+        shapely.points(xy[:, 0], xy[:, 1]), predicate="intersects")
+    a, b, c = tri[ti, 0], tri[ti, 1], tri[ti, 2]
+    v0, v1, v2 = b[:, :2] - a[:, :2], c[:, :2] - a[:, :2], xy[pi] - a[:, :2]
+    den = v0[:, 0] * v1[:, 1] - v1[:, 0] * v0[:, 1]
+    u = (v2[:, 0] * v1[:, 1] - v1[:, 0] * v2[:, 1]) / den
+    w = (v0[:, 0] * v2[:, 1] - v2[:, 0] * v0[:, 1]) / den
+    out = np.full(len(xy), -np.inf)
+    np.maximum.at(out, pi, a[:, 2] + u * (b[:, 2] - a[:, 2]) + w * (c[:, 2] - a[:, 2]))
+    return out
+
+
+def test_the_ground_slab_does_not_cover_a_road_in_a_cutting(tmp_path):
+    # a street 6 m down in a cutting between two streets on the ground, 18 m either side: the
+    # slab's 20 m grid vertices beside it all take the ground streets' z
+    m = synthetic._empty("cutting")
+    for rid, y, z in (("r1", 10.0, -6.0), ("r2", 28.0, 0.0), ("r3", -8.0, 0.0)):
+        m.roads.append(Road(id=rid, reference_line=LineString([(-60.0, y, z), (60.0, y, z)]),
+                            lanes=synthetic.two_way_lanes(), highway="residential"))
+    m = build_surfaces(m)
+    man = ue.export_ue(m, tmp_path / "ue", name="t", tile_m=0.0, buildings=False)
+    tris = {"groundplane": [], "ground": []}
+    for a in man["assets"]:
+        if a["kind"] in tris:
+            d = ue.read_glb(tmp_path / "ue" / a["file"])
+            tris[a["kind"]].append(ue.gltf_to_model(d["positions"])[d["faces"]])
+    slab = np.concatenate(tris["groundplane"])
+    # the cutting's carriageway (two 3.25 m lanes either side of y = 10), away from the road ends
+    xs, ys = np.meshgrid(np.arange(-50.0, 50.0, 1.0), np.arange(7.0, 13.01, 0.5))
+    xy = np.column_stack([xs.ravel(), ys.ravel()])
+    z = _slab_z_over(slab, xy)
+    assert z.max() <= -6.0 - ue.GROUND_PLANE_DROP + 1e-6
+    # the ground beside the cutting is still there (the ground fill's own mesh), up at the ground streets
+    terrain = np.concatenate(tris["groundplane"] + tris["ground"])
+    assert _slab_z_over(terrain, np.array([[0.0, 19.5]]))[0] > -6.0

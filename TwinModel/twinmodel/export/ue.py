@@ -37,6 +37,7 @@ from shapely.ops import unary_union
 
 from .. import profiles
 from ..model import Building, CurbLine, Road, TwinModel, road_osm_layer
+from ..surfaces import ground_layer_of
 from .mesh import (MATERIALS, _add_marking, _add_surface, _grid_split, _polygons, _z,
                    triangulate_polygon)
 
@@ -102,6 +103,7 @@ BUILDING_SINK = 0.3  # m, walls start this far below the lowest datum sample so 
 GROUND_PLANE_DROP = 0.35  # m below the datum: closes the block courtyards without z-fighting
 SKIRT_DROP = GROUND_PLANE_DROP + 0.15  # m below the datum: the skirt ends under the ground slab
 GROUND_PLANE_GRID = 20.0  # m subdivision so the slab follows the datum
+GROUND_PLANE_TUCK = 0.5  # m the slab reaches under the edge of a ground-level surface it is cut around
 GROUND_PLANE_MARGIN = 50.0  # m of apron around the outermost surface: an actor that leaves the
                             # road at the map edge lands on terrain, not in the void
 BOUNDARY_WALL_HEIGHT = 6.0  # m, invisible collision wall on the apron's perimeter
@@ -580,6 +582,27 @@ def road_plate_gaps(road: BaseGeometry, plates: BaseGeometry, cover: BaseGeometr
     return gap.buffer(0.005)  # a hair of overlap into both neighbours: no hairline seam
 
 
+def ground_slab_cutout(model: TwinModel, extra: BaseGeometry = None) -> BaseGeometry:
+    """Footprint the ground slab is cut around: every surface on the ground layer (plus
+    ``extra``, the paved road/plate slots), shrunk by ``GROUND_PLANE_TUCK`` so the slab still
+    reaches under their edges.
+
+    The slab samples the datum on a ``GROUND_PLANE_GRID`` grid. Where a road runs lower than
+    the ground beside it (a road in a cutting, the street between two embankments), a slab
+    triangle spanning it from vertices on the higher ground covered the road, or cut in and out
+    of its surface in a sawtooth. The ground-level surfaces have their own mesh, so the slab
+    is not needed under them. Decks and tunnels are not on the ground layer: the slab still
+    passes under a deck and over a tunnel."""
+    layers = {road_osm_layer(r) for r in model.roads}
+    g = ground_layer_of(layers) if layers else 0
+    geoms = [s.geometry for s in model.surfaces if int(s.tags.get("layer") or 0) == g]
+    if extra is not None and not extra.is_empty:
+        geoms.append(extra)
+    if not geoms:
+        return shapely.Polygon()
+    return unary_union(geoms).buffer(-GROUND_PLANE_TUCK)
+
+
 def _add_curb_strip(mb: MeshBuilder, model: TwinModel, curb: CurbLine, subdivide: bool) -> int:
     """Vertical curb face: a wall ring from the datum up ``curb.height`` with the curb-material
     band spanning the whole face. The face looks towards the low side; by construction
@@ -850,8 +873,11 @@ def export_ue(model: TwinModel, out_dir: Path | str, name: Optional[str] = None,
     if minx is not None:
         slab = box(minx - GROUND_PLANE_MARGIN, miny - GROUND_PLANE_MARGIN,
                    maxx + GROUND_PLANE_MARGIN, maxy + GROUND_PLANE_MARGIN)
+        cutout = ground_slab_cutout(model, gaps)
         for tile, piece in _tiles_of(slab, tile_m):
             b = mb(0, "groundplane", tile)
+            if not cutout.is_empty:
+                piece = piece.difference(shapely.clip_by_rect(cutout, *piece.bounds))
             for poly in _grid_split(piece, GROUND_PLANE_GRID):
                 verts, faces = triangulate_polygon(poly)
                 if len(faces) == 0:
