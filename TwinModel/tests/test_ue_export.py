@@ -547,6 +547,7 @@ def _slab_z_over(slab_tri: np.ndarray, xy: np.ndarray) -> np.ndarray:
 
 
 def test_the_ground_slab_does_not_cover_a_road_in_a_cutting(tmp_path):
+    """The slab is a floor under the ground-level surfaces: below them, never over them."""
     # a street 6 m down in a cutting between two streets on the ground, 18 m either side: the
     # slab's 20 m grid vertices beside it all take the ground streets' z
     m = synthetic._empty("cutting")
@@ -565,7 +566,29 @@ def test_the_ground_slab_does_not_cover_a_road_in_a_cutting(tmp_path):
     xs, ys = np.meshgrid(np.arange(-50.0, 50.0, 1.0), np.arange(7.0, 13.01, 0.5))
     xy = np.column_stack([xs.ravel(), ys.ravel()])
     z = _slab_z_over(slab, xy)
+    # under the road, not over it, and no hole into the void either
+    assert np.isfinite(z).all()
     assert z.max() <= -6.0 - ue.GROUND_PLANE_DROP + 1e-6
     # the ground beside the cutting is still there (the ground fill's own mesh), up at the ground streets
     terrain = np.concatenate(tris["groundplane"] + tris["ground"])
     assert _slab_z_over(terrain, np.array([[0.0, 19.5]]))[0] > -6.0
+
+
+def test_the_ground_floor_closes_the_gap_between_roads_at_different_z(tmp_path):
+    # a ramp climbing beside the road it leaves, their carriageways 1 m apart: the slot between
+    # them must show a floor under both, not the void
+    m = synthetic._empty("ramp")
+    m.roads.append(Road(id="main", reference_line=LineString([(-60.0, 0.0, 0.0), (60.0, 0.0, 0.0)]),
+                        lanes=synthetic.two_way_lanes(sidewalk_w=0.0), highway="motorway"))
+    m.roads.append(Road(id="ramp", reference_line=LineString([(-60.0, 7.5, 0.0), (60.0, 7.5, 4.0)]),
+                        lanes=synthetic.two_way_lanes(sidewalk_w=0.0), highway="motorway_link"))
+    m = build_surfaces(m)
+    man = ue.export_ue(m, tmp_path / "ue", name="t", tile_m=0.0, buildings=False)
+    slab = np.concatenate([ue.gltf_to_model(d["positions"])[d["faces"]]
+                           for d in (ue.read_glb(tmp_path / "ue" / a["file"]) for a in man["assets"]
+                                     if a["kind"] == "groundplane")])
+    xs, ys = np.meshgrid(np.arange(-50.0, 50.0, 1.0), np.arange(-3.0, 10.51, 0.5))
+    xy = np.column_stack([xs.ravel(), ys.ravel()])
+    z = _slab_z_over(slab, xy)
+    assert np.isfinite(z).all()
+    assert z.max() <= -ue.GROUND_PLANE_DROP + 1e-6  # under the lower road all along
