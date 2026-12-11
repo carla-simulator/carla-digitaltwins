@@ -527,3 +527,36 @@ def test_sidewalk_top_sits_a_curb_height_above_the_road_edge(tmp_path):
     # crossings stay at road level (vehicles must not beach): their z offset is millimetres
     cross = [s for s in m.surfaces if s.kind == "crossing"]
     assert all(s.z_offset <= 0.01 for s in cross)
+
+
+def test_a_ramp_beside_its_motorway_steps_instead_of_folding(tmp_path):
+    # a ramp climbing to 4 m right beside the road it leaves, their carriageways touching: one
+    # drivable surface. Its mesh must not fold across the seam (no road is steeper than its grade);
+    # the step between them is a wall.
+    m = synthetic._empty("ramp")
+    lanes = synthetic.two_way_lanes(sidewalk_w=0.0)
+    m.roads.append(Road(id="main", reference_line=LineString([(-60.0, 0.0, 0.0), (60.0, 0.0, 0.0)]),
+                        lanes=lanes, highway="motorway"))
+    m.roads.append(Road(id="ramp", reference_line=LineString([(-60.0, 6.5, 0.0), (60.0, 6.5, 4.0)]),
+                        lanes=lanes, highway="motorway_link"))
+    m = build_surfaces(m)
+    assert len([s for s in m.surfaces if s.kind == "drivable"]) == 1
+    man = ue.export_ue(m, tmp_path / "ue", name="t", tile_m=0.0, buildings=False)
+
+    def tris(kind):
+        out = [ue.gltf_to_model(d["positions"])[d["faces"]]
+               for d in (ue.read_glb(tmp_path / "ue" / a["file"]) for a in man["assets"] if a["kind"] == kind)]
+        return np.concatenate(out) if out else np.zeros((0, 3, 3))
+    t = tris("drivable")
+    n = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
+    slope = np.hypot(n[:, 0], n[:, 1]) / np.abs(n[:, 2])
+    assert slope.max() < 0.05
+    # the main road stays flat, the ramp's half climbs
+    c = t.mean(axis=1)
+    assert np.abs(c[c[:, 1] < 3.0][:, 2]).max() < 1e-3
+    assert c[c[:, 1] > 3.5][:, 2].max() > 3.5
+    # a wall on the seam (y = 3.25), as tall as the step at its high end
+    w = tris("riser")
+    on_seam = np.all(np.abs(w[:, :, 1] - 3.25) < 1e-6, axis=1)
+    assert on_seam.any()
+    assert w[on_seam][:, :, 2].max() == pytest.approx(4.0 * 115.0 / 120.0 + 0.0, abs=0.2)
