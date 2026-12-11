@@ -37,6 +37,7 @@ from shapely.ops import unary_union
 
 from .. import profiles
 from ..model import Building, CurbLine, Road, TwinModel, road_osm_layer
+from ..surfaces import ground_layer_of
 from .mesh import (MATERIALS, _add_marking, _add_surface, _grid_split, _polygons, _z,
                    triangulate_polygon)
 
@@ -102,6 +103,8 @@ BUILDING_SINK = 0.3  # m, walls start this far below the lowest datum sample so 
 GROUND_PLANE_DROP = 0.35  # m below the datum: closes the block courtyards without z-fighting
 SKIRT_DROP = GROUND_PLANE_DROP + 0.15  # m below the datum: the skirt ends under the ground slab
 GROUND_PLANE_GRID = 20.0  # m subdivision so the slab follows the datum
+GROUND_PLANE_TUCK = 0.5  # m the slab reaches under the edge of a ground-level surface it is cut around
+GROUND_FLOOR_STEP = 2.0  # m lattice the floor under the ground-level surfaces takes its cell minimum on
 GROUND_PLANE_MARGIN = 50.0  # m of apron around the outermost surface: an actor that leaves the
                             # road at the map edge lands on terrain, not in the void
 BOUNDARY_WALL_HEIGHT = 6.0  # m, invisible collision wall on the apron's perimeter
@@ -580,6 +583,59 @@ def road_plate_gaps(road: BaseGeometry, plates: BaseGeometry, cover: BaseGeometr
     return gap.buffer(0.005)  # a hair of overlap into both neighbours: no hairline seam
 
 
+def ground_slab_cutout(model: TwinModel, extra: BaseGeometry = None) -> BaseGeometry:
+    """Footprint under which the ground slab is a floor (``_GroundFloor``) instead of following
+    the datum: every surface on the ground layer (plus ``extra``, the paved road/plate slots),
+    shrunk by ``GROUND_PLANE_TUCK`` so the datum-following slab still reaches under their edges.
+
+    The slab samples the datum on a ``GROUND_PLANE_GRID`` grid. Where a road runs lower than
+    the ground beside it (a road in a cutting, the street between two embankments), a slab
+    triangle spanning it from vertices on the higher ground covered the road, or cut in and out
+    of its surface in a sawtooth. Decks and tunnels are not on the ground layer: the slab still
+    follows the ground under a deck and over a tunnel."""
+    layers = {road_osm_layer(r) for r in model.roads}
+    g = ground_layer_of(layers) if layers else 0
+    geoms = [s.geometry for s in model.surfaces if int(s.tags.get("layer") or 0) == g]
+    if extra is not None and not extra.is_empty:
+        geoms.append(extra)
+    if not geoms:
+        return shapely.Polygon()
+    return unary_union(geoms).buffer(-GROUND_PLANE_TUCK)
+
+
+class _GroundFloor:
+    """z of the floor the slab lays under the ground-level surfaces (``ground_slab_cutout``).
+
+    Under a surface the slab must not follow the datum: a triangle spanning two roads at
+    different z (a ramp beside the motorway it leaves) rises above the lower one. Left open,
+    the gaps between such roads look into the void. So every floor vertex sits
+    ``GROUND_PLANE_DROP`` under the lowest datum sample (``GROUND_FLOOR_STEP`` lattice) of each
+    ``GROUND_PLANE_GRID`` cell it touches; a triangle lies inside one cell (``_grid_split``),
+    so it stays under every surface of that cell."""
+
+    def __init__(self, model: TwinModel, layer: Optional[int]):
+        self.model, self.layer, self.cells = model, layer, {}
+        k = int(round(GROUND_PLANE_GRID / GROUND_FLOOR_STEP))
+        self.offsets = np.linspace(0.0, GROUND_PLANE_GRID, k + 1)
+
+    def _cell_min(self, i: int, j: int) -> float:
+        hit = self.cells.get((i, j))
+        if hit is None:
+            gx, gy = np.meshgrid(i * GROUND_PLANE_GRID + self.offsets, j * GROUND_PLANE_GRID + self.offsets)
+            z = np.asarray(self.model.sample_z(gx.ravel(), gy.ravel(), layer=self.layer), dtype=np.float64)
+            hit = self.cells[(i, j)] = float(z.min())
+        return hit
+
+    def z(self, xy: np.ndarray) -> np.ndarray:
+        eps, g = 1e-6, GROUND_PLANE_GRID
+        out = np.empty(len(xy))
+        for n, (x, y) in enumerate(xy):
+            out[n] = min(self._cell_min(i, j)
+                         for i in {math.floor((x - eps) / g), math.floor((x + eps) / g)}
+                         for j in {math.floor((y - eps) / g), math.floor((y + eps) / g)})
+        return out - GROUND_PLANE_DROP
+
+
 def _add_curb_strip(mb: MeshBuilder, model: TwinModel, curb: CurbLine, subdivide: bool) -> int:
     """Vertical curb face: a wall ring from the datum up ``curb.height`` with the curb-material
     band spanning the whole face. The face looks towards the low side; by construction
@@ -850,15 +906,27 @@ def export_ue(model: TwinModel, out_dir: Path | str, name: Optional[str] = None,
     if minx is not None:
         slab = box(minx - GROUND_PLANE_MARGIN, miny - GROUND_PLANE_MARGIN,
                    maxx + GROUND_PLANE_MARGIN, maxy + GROUND_PLANE_MARGIN)
+        # around the ground-level surfaces the slab follows the datum, under them it is a floor
+        cutout = ground_slab_cutout(model, gaps)
+        layers = {road_osm_layer(r) for r in model.roads}
+        floor = _GroundFloor(model, ground_layer_of(layers) if len(layers) > 1 else None)
         for tile, piece in _tiles_of(slab, tile_m):
             b = mb(0, "groundplane", tile)
-            for poly in _grid_split(piece, GROUND_PLANE_GRID):
-                verts, faces = triangulate_polygon(poly)
-                if len(faces) == 0:
-                    continue
-                zz = np.asarray(model.sample_z(verts[:, 0], verts[:, 1]), dtype=np.float64)
-                base0 = b.add_vertices(np.column_stack([verts, zz - GROUND_PLANE_DROP]))
-                b.add_faces("groundplane", faces, base0)
+            under = shapely.clip_by_rect(cutout, *piece.bounds).intersection(piece) if not cutout.is_empty else None
+            parts = [(piece.difference(under) if under is not None else piece, None)]
+            if under is not None and not under.is_empty:
+                parts.append((under, floor))
+            for geom, fl in parts:
+                for poly in _grid_split(geom, GROUND_PLANE_GRID):
+                    verts, faces = triangulate_polygon(poly)
+                    if len(faces) == 0:
+                        continue
+                    if fl is None:
+                        zz = np.asarray(model.sample_z(verts[:, 0], verts[:, 1]), dtype=np.float64) - GROUND_PLANE_DROP
+                    else:
+                        zz = fl.z(verts)
+                    base0 = b.add_vertices(np.column_stack([verts, zz]))
+                    b.add_faces("groundplane", faces, base0)
         # boundary wall: CW ring so the right-hand normal points inward (faces the map)
         rim = LineString(shapely.geometry.polygon.orient(slab, -1.0).exterior.coords).segmentize(GROUND_PLANE_GRID)
         xy = np.asarray(rim.coords)[:, :2]
