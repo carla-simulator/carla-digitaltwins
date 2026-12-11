@@ -208,11 +208,12 @@ def _chain_adjacent(model: TwinModel, chain_ids: set[str]) -> set[str]:
 
 
 def _crossing_samples(model: TwinModel, chain_xy: np.ndarray, half_width: float,
-                      skip: set[str], other: Callable[[Road], bool]) -> list[tuple[float, float]]:
+                      skip: set[str], other: Callable[[Road], bool],
+                      widths: Optional[list[float]] = None) -> list[tuple[float, float]]:
     """``[(s along the chain, z of the other road)]`` sampled every 2 m wherever a plain road
     for which ``other`` holds runs through the chain's footprint (its carriageway overlaps the
     chain's) without meeting it (``skip``: an abutment / portal is not a crossing). The other
-    roads' z is already set."""
+    roads' z is already set. ``widths``, when given, gets the other road's half width per sample."""
     line = LineString(chain_xy)
     deck = line.buffer(max(half_width, 2.0), cap_style="flat")
     out: list[tuple[float, float]] = []
@@ -242,25 +243,8 @@ def _crossing_samples(model: TwinModel, chain_xy: np.ndarray, half_width: float,
             z_lo = np.interp([below.project(Point(p)) for p in pts], s_below, c[:, 2])
             s_up = np.asarray([line.project(Point(p)) for p in pts], dtype=np.float64)
             out.extend((float(s), float(z)) for s, z in zip(s_up, z_lo))
-    return out
-
-
-def _clearance_deficits(model: TwinModel, chain_xy: np.ndarray, chain_z: np.ndarray,
-                        half_width: float, layer: int, skip: set[str],
-                        clearance: float) -> list[tuple[float, float]]:
-    """``[(s along the chain, how far the deck falls short of ``clearance``)]`` for every road
-    the chain passes over: plain roads on a lower OSM layer whose carriageway overlaps the deck
-    footprint and that do not meet the chain (an abutment is not a crossing).
-
-    Both z's are already set: the roads below took their (deck-masked) DEM profile before the
-    decks were resolved, and ``chain_z`` is the deck's straight line."""
-    s_chain = _vertex_s(chain_xy)
-    out: list[tuple[float, float]] = []
-    for s, z_lo in _crossing_samples(model, chain_xy, half_width, skip,
-                                     lambda r: road_osm_layer(r) < layer):
-        deficit = z_lo + clearance - float(np.interp(s, s_chain, chain_z))
-        if deficit > 0.0:
-            out.append((s, deficit))
+            if widths is not None:
+                widths.extend([w] * len(s_up))
     return out
 
 
@@ -312,24 +296,31 @@ def _chain_xy(chain: list[tuple[Road, str]]) -> np.ndarray:
 
 
 def apply_bridge_profiles(model: TwinModel, elevation: Elevation,
-                          roads: dict[str, Road]) -> tuple[int, int]:
-    """Give every bridge deck a straight profile between its two abutments; returns how many
-    deck roads were set and how many chains had to be lifted for clearance. Call after the non-bridge roads have their DEM profile.
+                          roads: dict[str, Road]) -> tuple[int, int, float]:
+    """Give every bridge deck its vertical alignment between its two abutments. Call after the
+    non-bridge roads have their DEM profile.
 
     A DTM (3DEP, ICGC MDT) has the deck removed, so sampling it along the deck drops the
     overpass into the trench of the road it crosses. A deck is usually several roads (one per
     OSM way, plus the width tapers ``lanegraph`` splits off), so the whole *chain* of linked
-    bridge roads is resolved at once and shares one straight line: an abutment z comes from the
+    bridge roads is resolved at once and shares one alignment: an abutment z comes from the
     non-bridge road linked at the end of the chain (its profile is already smoothed), else from
     the DEM at that chain end. Interpolating each piece on its own would pin the interior
     abutments to the DEM under the deck, which is exactly the trench.
 
     A chain end with no approach road is *free*: the deck leaves the bbox (SoMa's I-80 is
     elevated all the way across the tile) and there is no abutment anywhere in the data, so the
-    DEM there is bare earth under the viaduct — street level — and the straight line would lay
-    the deck on the road it flies over. A free end is therefore lifted until the deck clears
-    every road it crosses by ``ElevationRules.min_clearance_m``: both ends free shifts the whole
-    chain rigidly (its DEM-derived grade is kept), one end free pivots about the real abutment.
+    DEM there is bare earth under the viaduct — street level. With the other end anchored, the
+    free end starts level with that abutment; with both free, the chain keeps its DEM grade.
+
+    Then every deck, anchored or not, is raised wherever it passes over a road of a lower layer
+    until it clears it by ``ElevationRules.min_clearance_m`` across that road's width, with ramps
+    at ``deck_max_grade`` (``apply_tunnel_profiles`` mirrored). OSM often tags only the span
+    over the road as the bridge, and the DTM shows the approach viaducts as bare earth, so two
+    real abutments can still lay the deck on the road it crosses. A ramp that reaches an
+    abutment lifts it, and the caller welds the approach up onto it. Lower decks are resolved
+    first, so a deck clears the decks below at their final z. Returns how many deck roads were
+    set, how many chains were lifted, and the largest abutment lift.
     """
     bridge_ids = deck_road_ids(model)
 
@@ -378,61 +369,71 @@ def apply_bridge_profiles(model: TwinModel, elevation: Elevation,
 
     n = 0
     n_lifted = 0
-    for chain in _structure_chains(roads, bridge_ids):
+    max_abutment_lift = 0.0
+    # lower decks first: a deck's clearance is measured to the roads below at their final z
+    chains = sorted(_structure_chains(roads, bridge_ids),
+                    key=lambda ch: max(road_osm_layer(r) for r, _ in ch))
+    for chain in chains:
         z_head, head_anchored = anchor_z(chain[0][0], chain[0][1])
         z_tail, tail_anchored = anchor_z(chain[-1][0],
                                          "end" if chain[-1][1] == "start" else "start")
-        lengths = [r.length for r, _ in chain]
-        total = sum(lengths) or 1.0
-        if not (head_anchored and tail_anchored):
-            # the chain leaves the bbox: no abutment to interpolate from, so hold the clearance
-            # over everything the deck flies over instead (see the docstring)
-            chain_xy = _chain_xy(chain)
-            s_chain = _vertex_s(chain_xy)
-            span = float(s_chain[-1]) or 1.0
-            chain_z = z_head + (z_tail - z_head) * (s_chain / span)
-            half_w = max((r.width_left() + r.width_right()) / 2.0 for r, _ in chain) + 1.0
-            layer = max(road_osm_layer(r) for r, _ in chain) or 1
-            deficits = _clearance_deficits(
-                model, chain_xy, chain_z, half_w, layer,
-                _chain_adjacent(model, {r.id for r, _ in chain}), E.min_clearance_m)
-            d_head = d_tail = 0.0
-            for s, deficit in deficits:
-                if head_anchored:
-                    if s <= E.clearance_abutment_skip_m:
-                        continue
-                    d_tail = max(d_tail, deficit * span / s)
-                elif tail_anchored:
-                    if span - s <= E.clearance_abutment_skip_m:
-                        continue
-                    d_head = max(d_head, deficit * span / max(span - s, 1e-6))
-                else:
-                    d_head = d_tail = max(d_head, d_tail, deficit)
-            d_head = min(d_head, E.max_deck_lift_m)
-            d_tail = min(d_tail, E.max_deck_lift_m)
-            if d_head > 0.0 or d_tail > 0.0:
-                log.info("deck chain %s (%d roads, %.0f m, %s end%s free): lifted %+.2f / %+.2f m "
-                         "to clear %d sample(s) of the roads below by %.1f m",
-                         chain[0][0].id, len(chain), span,
-                         "both" if not (head_anchored or tail_anchored)
-                         else ("head" if not head_anchored else "tail"),
-                         "s" if not (head_anchored or tail_anchored) else "",
-                         d_head, d_tail, len(deficits), E.min_clearance_m)
-                z_head += d_head
-                z_tail += d_tail
+        if head_anchored != tail_anchored:
+            # the free end left the bbox, where the DEM is bare earth under the deck: start it
+            # level with the abutment rather than down on the street it flies over
+            if head_anchored:
+                z_tail = z_head
+            else:
+                z_head = z_tail
+        chain_xy = _chain_xy(chain)
+        s_chain = _vertex_s(chain_xy)
+        span = float(s_chain[-1]) or 1.0
+        half_w = max((r.width_left() + r.width_right()) / 2.0 for r, _ in chain) + 1.0
+        layer = max(road_osm_layer(r) for r, _ in chain) or 1
+        widths: list[float] = []
+        below = _crossing_samples(model, chain_xy, half_w,
+                                  _chain_adjacent(model, {r.id for r, _ in chain}),
+                                  lambda r: road_osm_layer(r) < layer, widths)
+        # a crossing this close to an anchored end is the abutment itself
+        keep = [not (head_anchored and s <= E.clearance_abutment_skip_m)
+                and not (tail_anchored and span - s <= E.clearance_abutment_skip_m)
+                for s, _ in below]
+        widths = [w for w, k in zip(widths, keep) if k]
+        below = [b for b, k in zip(below, keep) if k]
+        # dense vertical alignment: the straight line between the abutments, raised over every
+        # road below to the clearance with ramps at the maximum grade (``apply_tunnel_profiles``
+        # mirrored); a ramp that reaches an abutment lifts it, and the caller welds the approach
+        s_dense = np.unique(np.concatenate([s_chain, np.arange(0.0, span, 2.0), [span]]))
+        z_line = z_head + (z_tail - z_head) * (s_dense / span)
+        z_prof = z_line
+        if below:
+            s_c = np.asarray([s for s, _ in below])
+            z_req = np.asarray([z + E.min_clearance_m for _, z in below])
+            # full clearance across the road below, then the ramps
+            off = np.maximum(np.abs(s_dense[:, None] - s_c[None, :]) - np.asarray(widths)[None, :], 0.0)
+            env = np.max(z_req[None, :] - E.deck_max_grade * off, axis=1)
+            z_prof = np.maximum(z_line, np.minimum(env, z_line + E.max_deck_lift_m))
+            lift = z_prof - z_line
+            if lift.max() > 0.01:
                 n_lifted += 1
+                lift_head = float(lift[0]) if head_anchored else 0.0
+                lift_tail = float(lift[-1]) if tail_anchored else 0.0
+                max_abutment_lift = max(max_abutment_lift, lift_head, lift_tail)
+                log.info("deck chain %s (%d roads, %.0f m, %s): lifted up to %.2f m over %d "
+                         "sample(s) of the roads below for %.1f m of clearance at <= %.0f %% "
+                         "grade; abutments %+.2f / %+.2f m", chain[0][0].id, len(chain), span,
+                         "both abutments in the data" if head_anchored and tail_anchored
+                         else "clipped by the bbox", float(lift.max()), len(below),
+                         E.min_clearance_m, E.deck_max_grade * 100.0, lift_head, lift_tail)
         s0 = 0.0
-        for (r, entry), L in zip(chain, lengths):
-            za = z_head + (z_tail - z_head) * (s0 / total)
-            zb = z_head + (z_tail - z_head) * ((s0 + L) / total)
-            xy = np.asarray(r.reference_line.coords, dtype=np.float64)[:, :2]
+        for r, entry in chain:
+            line2d = _densified_line(r.reference_line, 4.0)
+            xy = np.asarray(line2d.coords, dtype=np.float64)
             s_v = _vertex_s(xy)
-            t = s_v / s_v[-1] if s_v[-1] > 0 else np.zeros_like(s_v)
-            z = (za + (zb - za) * t) if entry == "start" else (zb + (za - zb) * t)
-            r.reference_line = _with_z(r.reference_line, z)
-            s0 += L
+            s_on_chain = s0 + (s_v if entry == "start" else s_v[-1] - s_v)
+            r.reference_line = LineString(np.column_stack([xy, np.interp(s_on_chain, s_dense, z_prof)]))
+            s0 += float(s_v[-1])
             n += 1
-    return n, n_lifted
+    return n, n_lifted, max_abutment_lift
 
 
 def _with_z(line: LineString, z: np.ndarray) -> LineString:
@@ -670,8 +671,12 @@ def apply_elevation(model: TwinModel, elevation: Optional[Elevation] = None) -> 
         r.reference_line = _with_z(r.reference_line, z)
         max_resid = max(max_resid, resid)
         n_plain += 1
-    n_bridge, n_lifted = apply_bridge_profiles(model, el, roads)
-    n_welded = weld_deck_abutments(model, roads, deck_ids, E_rules.abutment_blend_m)
+    n_bridge, n_lifted, abutment_lift = apply_bridge_profiles(model, el, roads)
+    # a lifted abutment pulls its approach up onto an embankment: over abutment_blend_m, or as
+    # far as the maximum grade needs for the step
+    n_welded = weld_deck_abutments(
+        model, roads, deck_ids,
+        max(E_rules.abutment_blend_m, abutment_lift / max(E_rules.deck_max_grade, 1e-3)))
     n_tunnel, n_sunk, portal_sink = apply_tunnel_profiles(model, el, roads)
     n_portals = 0
     if n_tunnel:

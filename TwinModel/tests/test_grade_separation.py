@@ -180,3 +180,31 @@ def test_the_abutment_step_is_welded(frame):
             steps.append(abs(float(zd - za)))
     assert steps, "the fixture must have at least one deck/approach joint"
     assert max(steps) <= 0.05, f"abutment step of {max(steps):.2f} m left in the surface"
+
+
+# ---------------------------------------------- a deck between two abutments on the ground
+
+def test_a_deck_between_ground_abutments_still_clears_the_street(frame):
+    """OSM often tags only the span over the street as the bridge, and a DTM shows the approach
+    viaducts as the bare earth under them: both abutments then sit on the ground. The straight
+    line between them used to lay the deck on the street it crosses (Odaiba's ramps over the
+    Tokyo Wangan Road: 0.12 m)."""
+    m = _build(frame, _osm(frame, {**DECK, "bridge": "yes", "layer": "1"}, (-60.0, 60.0),
+                           approaches=True), _flat_dem())
+    with profiles.use("us_urban"):
+        E = profiles.get().elevation
+    assert m.metadata["elevation"]["deck_chains_lifted"] == 1
+    from scipy.spatial import cKDTree
+    deck = np.concatenate([np.asarray(r.reference_line.segmentize(2.0).coords)
+                           for r in m.roads if r.junction_id is None and road_is_bridge(r)])
+    street = np.concatenate([np.asarray(r.reference_line.segmentize(2.0).coords)
+                             for r in m.roads if r.junction_id is None and r.highway == "secondary"])
+    d, k = cKDTree(street[:, :2]).query(deck[:, :2])
+    gap = float(np.min(deck[d <= 4.0, 2] - street[k[d <= 4.0], 2]))
+    assert gap >= E.min_clearance_m - 0.05, f"deck cleared the street by only {gap:.2f} m"
+    # the lift ramps into the approaches at the deck's grade, with no step at the abutments
+    along = [r for r in m.roads if r.junction_id is None and r.highway == "motorway"]
+    c = np.concatenate([np.asarray(r.reference_line.coords) for r in along])
+    c = c[np.argsort(c[:, 1])]
+    grade = np.abs(np.diff(c[:, 2])) / np.maximum(np.diff(c[:, 1]), 1e-6)
+    assert grade[np.diff(c[:, 1]) > 0.5].max() <= E.deck_max_grade + 0.01
