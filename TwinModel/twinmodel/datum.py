@@ -329,8 +329,9 @@ def harmonize_junction_z(model: TwinModel, blend_m: Optional[float] = None,
     """Pull every junction's contact points onto one plane per junction (fitted through the
     contacts of its incoming/outgoing roads), blending each arm's profile over ``blend_m``
     (default ``profile.elevation.junction_blend_m``) from the contact, and set
-    connecting-road z from that plane (ends pinned to the linked lanes' z, blended over
-    ``conn_blend_m``, default ``profile.elevation.connecting_blend_m``). Mutates the
+    connecting-road z from that plane, clipped to the contacts' z span (ends pinned to the
+    linked lanes' z, blended over ``conn_blend_m``, default
+    ``profile.elevation.connecting_blend_m``). Mutates the
     reference lines; returns stats (max/rms contact adjustment, junctions touched)."""
     E = profiles.get().elevation
     if blend_m is None:
@@ -350,6 +351,7 @@ def harmonize_junction_z(model: TwinModel, blend_m: Optional[float] = None,
         if r.predecessor is not None and r.predecessor.element == "junction":
             contacts.setdefault(r.predecessor.id, []).append((r.id, False, c[0]))
     planes: dict[str, np.ndarray] = {}
+    z_range: dict[str, tuple[float, float]] = {}  # jid -> the contacts' z span on the plane
     adjustments: list[float] = []
     deltas: dict[str, list[float]] = {}  # road id -> [start delta, end delta]
     for jid, items in contacts.items():
@@ -357,6 +359,7 @@ def harmonize_junction_z(model: TwinModel, blend_m: Optional[float] = None,
         plane = _fit_plane(P)
         planes[jid] = plane
         target = plane[0] * P[:, 0] + plane[1] * P[:, 1] + plane[2]
+        z_range[jid] = (float(target.min()), float(target.max()))
         for (rid, at_end, xyz), zt in zip(items, target):
             dz = float(zt - xyz[2])
             adjustments.append(dz)
@@ -389,7 +392,9 @@ def harmonize_junction_z(model: TwinModel, blend_m: Optional[float] = None,
             continue
         a, b, cc = planes[r.junction_id]
         c = np.asarray(r.reference_line.coords, dtype=np.float64)
-        z = a * c[:, 0] + b * c[:, 1] + cc
+        # within its contacts' heights: contacts almost on one line fit a plane steeply tilted
+        # across it, which a connecting road curving off that line would follow far below them
+        z = np.clip(a * c[:, 0] + b * c[:, 1] + cc, *z_range[r.junction_id])
         seg = np.hypot(*np.diff(c[:, :2], axis=0).T)
         s = np.concatenate([[0.0], np.cumsum(seg)])
         L = float(s[-1]) if len(s) else 0.0
