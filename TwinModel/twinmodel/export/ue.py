@@ -85,6 +85,7 @@ ZEBRA_MIN_LEN = 2.0  # m, crossings shorter than this get no stripes
 # "free" edges and relied on the curb strips for the road side; every edge the curb lines
 # missed (7.5 % of the shared road/sidewalk boundary on Eixample) showed the void underneath
 # as a black slot, and the plates read as floating planes.
+BANDED_KINDS = frozenset({"drivable", "parking"})  # surfaces split per road (RoadBands)
 SKIRT_KINDS = frozenset({"sidewalk", "island", "median", "verge", "ground"})
 PLATE_WALL_INSET = 0.02  # m, the wall sits this far inside the plate edge so the curb strips (on
                          # the exact boundary, 15 cm tall) stay in front of it instead of z-fighting
@@ -580,6 +581,139 @@ def road_plate_gaps(road: BaseGeometry, plates: BaseGeometry, cover: BaseGeometr
     return gap.buffer(0.005)  # a hair of overlap into both neighbours: no hairline seam
 
 
+ROAD_BAND_SAMPLE_M = 1.0  # m between the reference-line samples whose Voronoi cells split overlapping bands
+ROAD_BAND_MARGIN_M = 2.0  # m a road's band reaches past its outermost lane (the surface edge is not exact)
+ROAD_STEP_MIN = 0.02  # m: a height step between two roads' parts of one surface below this gets no wall
+
+
+class RoadBands:
+    """The part of a surface each road owns, so the mesh never folds between two roads.
+
+    A surface is one polygon over several roads (all of a layer's carriageways merge into one
+    drivable surface). Triangulated as one, with each vertex on the datum, a triangle spanning
+    two roads at different z (a ramp climbing beside the motorway it leaves) is a steep fold,
+    and the folds along the seam form a sawtooth. Here each road (not in a junction) owns its
+    cross-section band (all lanes from its reference line, plus ``ROAD_BAND_MARGIN_M``), and
+    where two bands overlap the nearer reference line wins. A surface is split into those bands,
+    each triangulated on its own with the z of its own road's reference line, and a wall closes
+    the step between two bands. What no band covers keeps the datum: the junctions, whose z is
+    one plane anyway."""
+
+    def __init__(self, model: TwinModel, layer: Optional[int]):
+        from ..datum import _side_widths
+        lay = int(layer or 0)
+        roads, bands = [], []
+        # without road z the surfaces sit on the DEM: nothing to take from the reference lines
+        for r in (model.roads if model.road_datum() is not None else []):
+            if r.junction_id is not None or road_osm_layer(r) != lay:
+                continue
+            c = np.asarray(r.reference_line.coords, dtype=np.float64)
+            if len(c) < 2 or c.shape[1] < 3:
+                continue
+            line = LineString(c[:, :2])
+            if line.length <= 0:
+                continue
+            wl, wr = _side_widths(r)
+            parts = [line.buffer(w, single_sided=True) for w in (wl, -wr) if abs(w) > 0]
+            band = unary_union(parts) if parts else None
+            if band is None or band.is_empty:
+                continue
+            roads.append((line, np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(c[:, :2], axis=0).T))]), c[:, 2]))
+            bands.append(band)
+        # where bands overlap (or a band falls short of the surface edge), a point goes to the
+        # nearest reference line: the Voronoi cells of their 1 m samples, merged per road
+        own = []
+        if bands:
+            pts, owner = [], []
+            for i, (line, _, _) in enumerate(roads):
+                d = np.arange(0.0, line.length + 1e-9, ROAD_BAND_SAMPLE_M)
+                xy = shapely.get_coordinates(shapely.line_interpolate_point(line, d))
+                pts.append(xy)
+                owner.append(np.full(len(xy), i))
+            pts, owner = np.concatenate(pts), np.concatenate(owner)
+            _, first = np.unique(np.round(pts, 3), axis=0, return_index=True)
+            pts, owner = pts[np.sort(first)], owner[np.sort(first)]
+            cells = shapely.get_parts(shapely.voronoi_polygons(shapely.multipoints(pts), ordered=True))
+            for i, b in enumerate(bands):
+                region = shapely.union_all(cells[owner == i])
+                own.append(region.intersection(b.buffer(ROAD_BAND_MARGIN_M, cap_style="flat", join_style="mitre")))
+        self.roads, self.bands = roads, own
+        self.tree = shapely.STRtree(own) if own else None
+
+    def split(self, geom: BaseGeometry) -> list[tuple[BaseGeometry, Optional[int]]]:
+        """``geom`` cut into (piece, road index) for every band it overlaps, and (rest, None)."""
+        if self.tree is None or geom.is_empty:
+            return [(geom, None)]
+        out, taken = [], []
+        for i in self.tree.query(geom, predicate="intersects"):
+            piece = geom.intersection(self.bands[i])
+            if not piece.is_empty and piece.area > 1e-4:
+                out.append((piece, int(i)))
+                taken.append(self.bands[i])
+        rest = geom.difference(unary_union(taken)) if taken else geom
+        if not rest.is_empty and rest.area > 1e-4:
+            out.append((rest, None))
+        return out
+
+    def z(self, i: int, xy: np.ndarray) -> np.ndarray:
+        """z of road ``i``'s reference line at the foot of each xy."""
+        line, s_arr, z_arr = self.roads[i]
+        s = shapely.line_locate_point(line, shapely.points(xy[:, 0], xy[:, 1]))
+        return np.interp(s, s_arr, z_arr)
+
+
+def _add_banded_surface(mb_kind, mb_wall, model: TwinModel, geom: BaseGeometry, z_offset: float,
+                        kind: str, subdivide: bool, layer: Optional[int], bands: RoadBands) -> tuple[int, int]:
+    """``_add_surface`` with ``geom`` split into its road bands (``RoadBands``) and a riser wall
+    on each seam with a step. Returns (faces, wall faces)."""
+    parts = bands.split(geom)
+    if len(parts) == 1 and parts[0][1] is None:
+        return _add_surface(mb_kind, model, geom, z_offset, kind, subdivide, layer), 0
+    grid = profiles.get().elevation.mesh_grid_m
+
+    def zf(i, xy):
+        return (bands.z(i, xy) if i is not None else _z(model, xy, 0.0, layer)) + z_offset
+    n = 0
+    for piece, i in parts:
+        for poly in (_grid_split(piece, grid) if subdivide else _polygons(piece)):
+            verts, faces = triangulate_polygon(poly)
+            if len(faces) == 0:
+                continue
+            base = mb_kind.add_vertices(np.column_stack([verts, zf(i, verts)]))
+            mb_kind.add_faces(kind, faces, base)
+            n += len(faces)
+    n_wall = 0
+    for a in range(len(parts)):
+        for b in range(a + 1, len(parts)):
+            seam = shapely.line_merge(shapely.intersection(parts[a][0].boundary, parts[b][0].boundary))
+            for line in _lines(seam):
+                line = line.segmentize(1.0)
+                xy = np.asarray(line.coords, dtype=np.float64)[:, :2]
+                if len(xy) < 2:
+                    continue
+                za, zb = zf(parts[a][1], xy), zf(parts[b][1], xy)
+                if np.abs(za - zb).max() < ROAD_STEP_MIN:
+                    continue
+                top, bottom = np.maximum(za, zb), np.minimum(za, zb)
+                # both faces: the seam's low side may be either
+                n_wall += _add_wall_ring(mb_wall, line, top, bottom, outward_right=True)
+                n_wall += _add_wall_ring(mb_wall, line, top, bottom, outward_right=False)
+    return n, n_wall
+
+
+def _lines(geom: BaseGeometry) -> list[LineString]:
+    if geom is None or geom.is_empty:
+        return []
+    if isinstance(geom, LineString):
+        return [geom]
+    if hasattr(geom, "geoms"):
+        out = []
+        for g in geom.geoms:
+            out.extend(_lines(g))
+        return out
+    return []
+
+
 def _add_curb_strip(mb: MeshBuilder, model: TwinModel, curb: CurbLine, subdivide: bool) -> int:
     """Vertical curb face: a wall ring from the datum up ``curb.height`` with the curb-material
     band spanning the whole face. The face looks towards the low side; by construction
@@ -770,6 +904,8 @@ def export_ue(model: TwinModel, out_dir: Path | str, name: Optional[str] = None,
     plates_union = unary_union([s.geometry for s in model.surfaces if s.kind in SKIRT_KINDS])
     cover_union = unary_union([s.geometry for s in model.surfaces])
     overlays: list[tuple] = []   # (surface, polygon) crossings drawn on the road mesh
+    road_bands: dict[int, RoadBands] = {}
+    n_step_walls = 0
     n_cross_overlay = n_cross_base = 0
     for s in model.surfaces:
         kind = s.kind if s.kind in KIND_MATERIAL else "drivable"
@@ -783,6 +919,15 @@ def export_ue(model: TwinModel, out_dir: Path | str, name: Optional[str] = None,
                     n_cross_base += 1
                     for tile, piece in _tiles_of(poly, tile_m):
                         _add_surface(mb(layer, kind, tile), model, piece, s.z_offset, kind, subdivide, layer)
+            continue
+        if subdivide and kind in BANDED_KINDS:
+            key = int(layer or 0)
+            if key not in road_bands:
+                road_bands[key] = RoadBands(model, layer)
+            for tile, piece in _tiles_of(s.geometry, tile_m):
+                _, nw = _add_banded_surface(mb(layer, kind, tile), mb(layer, "riser", tile), model, piece,
+                                            s.z_offset, kind, subdivide, layer, road_bands[key])
+                n_step_walls += nw
             continue
         for tile, piece in _tiles_of(s.geometry, tile_m):
             _add_surface(mb(layer, kind, tile), model, piece, s.z_offset, kind, subdivide, layer)
@@ -866,6 +1011,7 @@ def export_ue(model: TwinModel, out_dir: Path | str, name: Optional[str] = None,
         n_boundary = _add_wall_ring(mb(0, "boundary", (0, 0)), rim, zg + BOUNDARY_WALL_HEIGHT, zg)
     else:
         n_boundary = 0
+    log.info("road bands: %d step wall faces between roads of one surface", n_step_walls)
     log.info("crossings: %d on the road mesh, %d as road; paved %.1f m2 of road/plate slots; "
              "%d plate wall faces; %d boundary wall faces", n_cross_overlay, n_cross_base,
              n_gap_m2, n_wall_faces, n_boundary)
