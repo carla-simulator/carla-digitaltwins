@@ -329,7 +329,12 @@ def apply_bridge_profiles(model: TwinModel, elevation: Elevation,
     DEM there is bare earth under the viaduct — street level — and the straight line would lay
     the deck on the road it flies over. A free end is therefore lifted until the deck clears
     every road it crosses by ``ElevationRules.min_clearance_m``: both ends free shifts the whole
-    chain rigidly (its DEM-derived grade is kept), one end free pivots about the real abutment.
+    chain rigidly (its DEM-derived grade is kept), one end free pivots about the real abutment
+    and starts level with it.
+
+    A chain end in a junction is anchored too: to the junction's plain arms, else to the deck
+    resolved through it first, so the decks of a motorway split or merge meet at one z. Chains
+    are resolved most anchored first, and each one anchors the junctions at its ends.
     """
     bridge_ids = deck_road_ids(model)
 
@@ -376,12 +381,56 @@ def apply_bridge_profiles(model: TwinModel, elevation: Elevation,
             cands.append(float(np.asarray(elevation.sample(p[0], p[1]), dtype=np.float64)))
         return max(cands), anchored
 
+    def junction_at(r: Road, end: str) -> Optional[str]:
+        link = r.predecessor if end == "start" else r.successor
+        return link.id if link is not None and link.element == "junction" else None
+
+    # A deck that ends in a junction (a motorway split or merge, a ramp joining a street) meets
+    # the junction's other arms there, so the junction is its abutment. A junction with a plain
+    # arm sits on that arm's (already smoothed) contact z; one whose arms are all decks takes the
+    # z of the first deck resolved through it, and the decks are resolved from the best anchored.
+    plain_arm_z: dict[str, list[float]] = {}
+    skip_ids = bridge_ids | tunnel_road_ids(model)
+    for r in model.roads:
+        if r.junction_id is not None or r.id in skip_ids:
+            continue
+        for end in ("start", "end"):
+            jid = junction_at(r, end)
+            if jid is not None:
+                plain_arm_z.setdefault(jid, []).append(_contact_z(r, end))
+    junction_z = {jid: float(np.mean(zs)) for jid, zs in plain_arm_z.items()}
+
+    def end_anchor(r: Road, end: str) -> tuple[float, bool]:
+        z, anchored = anchor_z(r, end)
+        if not anchored:
+            jid = junction_at(r, end)
+            if jid is not None and jid in junction_z:
+                return junction_z[jid], True
+        return z, anchored
+
+    def outer_ends(chain: list[tuple[Road, str]]) -> tuple[tuple[Road, str], tuple[Road, str]]:
+        return ((chain[0][0], chain[0][1]),
+                (chain[-1][0], "end" if chain[-1][1] == "start" else "start"))
+
     n = 0
     n_lifted = 0
-    for chain in _structure_chains(roads, bridge_ids):
-        z_head, head_anchored = anchor_z(chain[0][0], chain[0][1])
-        z_tail, tail_anchored = anchor_z(chain[-1][0],
-                                         "end" if chain[-1][1] == "start" else "start")
+    pending = _structure_chains(roads, bridge_ids)
+    while pending:
+        # the chain with the most anchored ends first; its junction ends then anchor the next
+        anchors = []
+        for chain in pending:
+            head, tail = outer_ends(chain)
+            anchors.append((end_anchor(*head), end_anchor(*tail)))
+        best = max(range(len(pending)), key=lambda i: anchors[i][0][1] + anchors[i][1][1])
+        chain = pending.pop(best)
+        (z_head, head_anchored), (z_tail, tail_anchored) = anchors[best]
+        if head_anchored != tail_anchored:
+            # the free end left the bbox, where the DEM is bare earth under the deck: start it
+            # level with the abutment rather than down on the street it flies over
+            if head_anchored:
+                z_tail = z_head
+            else:
+                z_head = z_tail
         lengths = [r.length for r, _ in chain]
         total = sum(lengths) or 1.0
         if not (head_anchored and tail_anchored):
@@ -432,6 +481,10 @@ def apply_bridge_profiles(model: TwinModel, elevation: Elevation,
             r.reference_line = _with_z(r.reference_line, z)
             s0 += L
             n += 1
+        for (r, end), z in zip(outer_ends(chain), (z_head, z_tail)):
+            jid = junction_at(r, end)
+            if jid is not None:
+                junction_z.setdefault(jid, z)
     return n, n_lifted
 
 
