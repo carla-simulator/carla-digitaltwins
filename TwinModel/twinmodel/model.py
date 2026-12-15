@@ -394,8 +394,19 @@ class TwinModel:
         None when no road carries a non-zero z (``sample_z`` then falls back to the DEM / 0)."""
         from .datum import RoadDatum, roads_have_z
         self._datum_key = self._datum_fingerprint()
+        kw.setdefault("layer_of", self.road_layers())
         self._datum = RoadDatum(self.roads, self.elevation, **kw) if roads_have_z(self.roads) else None
         return self._datum
+
+    def road_layers(self) -> dict[str, int]:
+        """OSM layer per road id; a connecting road takes its junction's layer (the most common layer of its incoming roads)."""
+        out = {r.id: road_osm_layer(r) for r in self.roads if r.junction_id is None}
+        for j in self.junctions:
+            ls = [out.get(c.incoming_road, 0) for c in j.connections]
+            jl = max(set(ls), key=ls.count) if ls else 0
+            for c in j.connections:
+                out[c.connecting_road] = jl
+        return out
 
     def road_datum(self):
         """The cached ``RoadDatum`` (rebuilt when reference lines changed); None without road z."""

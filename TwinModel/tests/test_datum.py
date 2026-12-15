@@ -8,7 +8,7 @@ from shapely.geometry import LineString
 
 from twinmodel.datum import RoadDatum, harmonize_junction_z, roads_have_z
 from twinmodel.export.mesh import export_obj
-from twinmodel.model import Elevation, Lane, Road, RoadLink, TwinModel
+from twinmodel.model import Connection, Elevation, Junction, Lane, Road, RoadLink, TwinModel
 from twinmodel.surfaces import build_surfaces
 from tests import synthetic
 from tests.synthetic_xodr import straight_road as xodr_straight_road
@@ -181,3 +181,34 @@ def test_validate_z_error_measures_xodr_vs_datum_not_dem(tmp_path):
     assert rep["z_error"]["p95"] < 0.02
     assert rep["z_error_dem"]["p95"] > 0.1
     assert "z_error_dem" in summary(rep)
+
+
+def _deck_and_street():
+    """A street on the ground (z 0) and a 10 m wide viaduct (layer 1, z 8) 60 m north of it."""
+    street = _road("g", [(-100, 0, 0.0), (100, 0, 0.0)], _lanes([3.0], [3.0]))
+    deck = _road("d", [(-100, 60, 8.0), (100, 60, 8.0)], _lanes([5.0], [5.0]),
+                 tags={"layer": "1", "bridge": "yes"})
+    return street, deck
+
+
+def test_ground_query_does_not_climb_onto_a_deck():
+    # under the viaduct and beyond layer_fallback of the street: the ground stays on the street's z
+    street, deck = _deck_and_street()
+    d = RoadDatum([street, deck], None)
+    assert d.z(0.0, 60.0, layer=0) == pytest.approx(0.0)
+    assert d.z(0.0, 60.0, layer=1) == pytest.approx(8.0)
+    assert d.z(0.0, 60.0) == pytest.approx(8.0)  # no layer: unchanged, the covering road
+
+
+def test_connecting_road_takes_its_junction_layer():
+    # two deck arms meet in a junction whose connecting road carries no layer tag of its own
+    street, deck = _deck_and_street()
+    a = _road("a", [(-100, 60, 8.0), (-10, 60, 8.0)], _lanes([5.0], [5.0]), tags={"layer": "1"})
+    b = _road("b", [(10, 60, 8.0), (100, 60, 8.0)], _lanes([5.0], [5.0]), tags={"layer": "1"})
+    c = _road("c", [(-10, 60, 8.0), (10, 60, 8.0)], _lanes([5.0], [5.0]), junction_id="j")
+    m = TwinModel(name="t", origin_lat=0, origin_lon=0, bbox_wgs84=BBOX)
+    m.roads = [street, a, b, c]
+    m.junctions = [Junction(id="j", connections=[Connection(id="j_0", incoming_road="a", connecting_road="c")])]
+    assert m.road_layers()["c"] == 1
+    assert m.sample_z(0.0, 60.0, layer=0) == pytest.approx(0.0)
+    assert m.sample_z(0.0, 60.0, layer=1) == pytest.approx(8.0)

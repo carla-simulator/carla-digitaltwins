@@ -527,3 +527,23 @@ def test_sidewalk_top_sits_a_curb_height_above_the_road_edge(tmp_path):
     # crossings stay at road level (vehicles must not beach): their z offset is millimetres
     cross = [s for s in m.surfaces if s.kind == "crossing"]
     assert all(s.z_offset <= 0.01 for s in cross)
+
+
+def test_groundplane_follows_the_ground_under_a_viaduct(tmp_path):
+    # the ground slab under a deck stays at street level instead of tenting up to the deck
+    from shapely.geometry import LineString
+    from twinmodel.model import Lane, Road, Surface
+    m = TwinModel(name="t", origin_lat=0, origin_lon=0, bbox_wgs84=(41.3905, 2.1630, 41.3945, 2.1690))
+    lanes = [Lane(id=1, type="driving", width=3.0), Lane(id=-1, type="driving", width=3.0)]
+    m.roads = [Road(id="g", reference_line=LineString([(-100, 0, 0.0), (100, 0, 0.0)]), lanes=lanes),
+               Road(id="d", reference_line=LineString([(-100, 60, 8.0), (100, 60, 8.0)]), lanes=lanes,
+                    tags={"layer": "1", "bridge": "yes"})]
+    m.surfaces = [Surface(id="s", kind="drivable", geometry=box(-100, -3, 100, 3), tags={"layer": 0})]
+    assert ue.ground_layer(m) == 0
+    ue.export_ue(m, tmp_path, name="t")
+    zs = []
+    for f in tmp_path.glob("**/*groundplane*.glb"):
+        g = ue.gltf_to_model(ue.read_glb(f)["positions"])
+        zs.append(g[:, 2])
+    zs = np.concatenate(zs)
+    assert zs.max() < 1.0
