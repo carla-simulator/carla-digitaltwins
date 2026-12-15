@@ -408,3 +408,13 @@ def test_stockton_validation(stockton):
     assert m.surfaces_of("tunnel_wall")
     assert {s.tags.get("layer") for s in m.surfaces_of("ground")} == {0}
     assert {-2, 0} <= {s.tags.get("layer") for s in m.surfaces_of("drivable")}
+
+
+def test_the_sunk_tunnel_is_logged(frame, caplog):
+    """The log line once had one argument fewer than its format, so logging printed a traceback
+    instead of the line."""
+    with caplog.at_level("INFO", logger="twinmodel.cli"):
+        _build(frame, _osm(frame, 60.0, approaches=True))
+    lines = [r.getMessage() for r in caplog.records if r.msg.startswith("tunnel chain")]
+    assert lines, "the short tunnel is sunk, so its chain must be logged"
+    assert "8 % grade" in lines[0], lines[0]
